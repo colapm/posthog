@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Resume-only recovery.
+#
+# The compose service names in .env.services have to resolve to loopback for the
+# host-networked containers to find each other. /etc/hosts is rewritten outside
+# the repository, so re-apply the aliases before services come back up.
+set -euo pipefail
+
+HOST_ALIASES="db redis7 kafka zookeeper clickhouse clickhouse-coordinator objectstorage seaweedfs temporal elasticsearch valkey-cluster redis-cluster etcd maildev personhog-router web capture plugins"
+
+if ! grep -q "niteshift posthog dev aliases" /etc/hosts; then
+    printf '\n# niteshift posthog dev aliases\n127.0.0.1 %s\n' "$HOST_ALIASES" >>/etc/hosts
+fi

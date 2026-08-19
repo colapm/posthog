@@ -1,0 +1,42 @@
+services:
+    # Postgres, Redis, ZooKeeper, Kafka, ClickHouse and object storage, run from
+    # the repository's own compose file plus the sandbox override that setup
+    # generates. One supervised manager owns the whole set.
+    - name: infra
+      command: docker compose -p posthog -f docker-compose.dev.yml -f .niteshift-local/docker-compose.niteshift.yml up db redis7 zookeeper kafka kafka-init clickhouse objectstorage
+      stopGracePeriod: 60s
+
+    # Django on 8000. The env files carry the service connection defaults and the
+    # dev runtime knobs, in the same precedence bin/start uses.
+    - name: backend
+      command: bash -c 'for f in .env.development .env.services; do while IFS="=" read -r n v; do [ -n "${!n+x}" ] || export "$n=$v"; done < <(grep -E "^[A-Za-z_][A-Za-z0-9_]*=" "$f"); done; . .venv/bin/activate; exec ./bin/start-backend'
+      environment:
+          - name: DEBUG
+            value: '1'
+          # Preview viewers land on the app already signed in as the seeded user.
+          - name: AUTO_LOGIN
+            value: '1'
+          # bin/start-backend otherwise binds the Docker bridge gateway, which the
+          # host-networked stack does not have.
+          - name: HOST_BIND
+            value: 127.0.0.1
+          # Empty means Django asks for Vite assets on its own origin, which the
+          # proxy routes to the dev server.
+          - name: JS_URL
+            value: ''
+          - name: EXTRA_CSRF_TRUSTED_ORIGINS
+            value: https://*.preview.niteshift.dev
+
+    # Vite dev server on 8234, reached through the proxy.
+    - name: frontend
+      command: bash -c 'JS_URL=${NITESHIFT_PORT_8010_URL:-http://localhost:8010}; case $JS_URL in https://*) JS_URL=$JS_URL:443;; esac; export JS_URL; exec ./bin/start-frontend'
+      environment:
+          - name: PATH
+            value: /opt/node24/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          - name: VITE_ALLOWED_HOSTS
+            value: localhost,.preview.niteshift.dev
+
+    # The app's front door, matching the http://localhost:8010 the handbook documents.
+    - name: proxy
+      command: caddy run --config .niteshift-local/Caddyfile --adapter caddyfile
+      port: 8010

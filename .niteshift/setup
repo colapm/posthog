@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# One-shot bootstrap for a fresh PostHog sandbox.
+#
+# Mirrors the hybrid layout described in
+# docs/published/handbook/engineering/developing-locally.md: backing services run
+# in Docker, the Django and Vite processes run on the host.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+GENERATED_DIR=".niteshift-local"
+NODE_PREFIX="/opt/node24"
+
+# Every backing service is addressed by its compose name in .env.services (db,
+# kafka, clickhouse, ...). Containers run on the host network here, so those
+# names have to resolve to loopback on the host and inside each container.
+HOST_ALIASES="db redis7 kafka zookeeper clickhouse clickhouse-coordinator objectstorage seaweedfs temporal elasticsearch valkey-cluster redis-cluster etcd maildev personhog-router web capture plugins"
+
+# Started by .niteshift/services.yaml; setup only needs them up early enough to migrate.
+INFRA_SERVICES="db redis7 zookeeper kafka kafka-init clickhouse objectstorage"
+
+echo "==> Host aliases"
+if ! grep -q "niteshift posthog dev aliases" /etc/hosts; then
+    printf '\n# niteshift posthog dev aliases\n127.0.0.1 %s\n' "$HOST_ALIASES" >>/etc/hosts
+fi
+
+echo "==> Node $(tr -d 'v \n' <.nvmrc)"
+NODE_VERSION="$(tr -d 'v \n' <.nvmrc)"
+if [ "$("$NODE_PREFIX/bin/node" -v 2>/dev/null || true)" != "v$NODE_VERSION" ]; then
+    rm -rf "$NODE_PREFIX"
+    mkdir -p "$NODE_PREFIX"
+    curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.xz" |
+        tar -xJ -C "$NODE_PREFIX" --strip-components=1
+fi
+export PATH="$NODE_PREFIX/bin:$PATH"
+
+echo "==> Generated sandbox configuration"
+mkdir -p "$GENERATED_DIR"
+grep -qxF "/$GENERATED_DIR/" .git/info/exclude 2>/dev/null ||
+    echo "/$GENERATED_DIR/" >>.git/info/exclude
+
+# Sandbox infrastructure already listens on 8443, where ClickHouse puts its HTTPS
+# port. Nothing in local dev talks to it, so drop it rather than move it.
+cat >"$GENERATED_DIR/clickhouse-ports.xml" <<'EOF'
+<?xml version="1.0"?>
+<clickhouse>
+    <https_port remove="1"/>
+</clickhouse>
+EOF
+
+# Docker bridge networking is unavailable in the sandbox, so every container runs
+# on the host network and reaches its peers through the loopback aliases above.
+{
+    echo "services:"
+    for service in $INFRA_SERVICES; do
+        echo "    $service:"
+        echo "        network_mode: host"
+        echo "        ports: !reset null"
+        echo "        extra_hosts:"
+        for alias in $HOST_ALIASES; do
+            echo "            - '$alias:127.0.0.1'"
+        done
+        if [ "$service" = "zookeeper" ]; then
+            # Sandbox infrastructure owns 8080, where the AdminServer binds.
+            echo "        environment:"
+            echo "            ZOO_ADMINSERVER_ENABLED: 'false'"
+        fi
+        if [ "$service" = "clickhouse" ]; then
+            echo "        volumes:"
+            echo "            - ./$GENERATED_DIR/clickhouse-ports.xml:/etc/clickhouse-server/config.d/niteshift-ports.xml"
+        fi
+    done
+} >"$GENERATED_DIR/docker-compose.niteshift.yml"
+
+# Single front door for the preview: Django serves the app, the Vite dev server
+# serves its own module graph, and both answer on one origin so the browser needs
+# no second preview URL. Django sends X-Frame-Options: SAMEORIGIN, which blocks
+# the preview iframe; its frame-ancestors policy is report-only, so dropping the
+# header is all the framing fix needed.
+cat >"$GENERATED_DIR/Caddyfile" <<'EOF'
+{
+	admin off
+	auto_https off
+}
+
+:8010 {
+	header -X-Frame-Options
+
+	@vite_hmr {
+		header Connection *Upgrade*
+		header Sec-Websocket-Protocol vite-hmr
+	}
+	handle @vite_hmr {
+		reverse_proxy 127.0.0.1:8234
+	}
+
+	@vite path /@vite/* /@react-refresh /@id/* /@fs/* /src/* /node_modules/* /.vite/* /__vite_ping
+	handle @vite {
+		reverse_proxy 127.0.0.1:8234
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8000
+	}
+}
+EOF
+
+echo "==> Python dependencies"
+uv sync
+
+echo "==> JavaScript dependencies"
+pnpm install --frozen-lockfile --prefer-offline
+
+echo "==> GeoLite database"
+./bin/download-mmdb
+
+echo "==> Backing services"
+ns services start infra
+docker compose -p posthog -f docker-compose.dev.yml -f "$GENERATED_DIR/docker-compose.niteshift.yml" \
+    exec -T db sh -c 'until pg_isready -U posthog -q; do sleep 2; done'
+curl -sf -o /dev/null --retry 60 --retry-delay 2 --retry-connrefused --retry-all-errors \
+    http://localhost:8123/ping
+
+echo "==> Migrations"
+# .env.development wins over .env.services, matching bin/start.
+for env_file in .env.development .env.services; do
+    while IFS='=' read -r name value; do
+        [ -n "${!name+x}" ] || export "$name=$value"
+    done < <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$env_file")
+done
+export DEBUG=1
+# shellcheck disable=SC1091
+. .venv/bin/activate
+bin/hogli db:restore-schema-if-fresh
+bin/migrate --scope=postgres
+bin/migrate --scope=clickhouse
+
+echo "==> Local bootstrap"
+bin/ensure-local-setup
+
+if [ "$(python manage.py shell -c 'from posthog.models import User; print(User.objects.count())' | tail -1)" = "0" ]; then
+    echo "==> Demo data"
+    python manage.py generate_demo_data --n-clusters 40 --days-past 30 --days-future 0
+fi
+
+echo "Setup complete. The app is served on port 8010; log in as test@posthog.com / 12345678."
