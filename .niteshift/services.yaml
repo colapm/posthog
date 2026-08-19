@@ -1,0 +1,52 @@
+services:
+    # Owns every container: Postgres, ClickHouse, Redpanda, Redis, Zookeeper,
+    # object storage, the flag service, the dev proxy and the preview proxy.
+    # Port 8011 is the preview proxy, which serves the whole app on one origin.
+    - name: infra
+      command: |
+          exec docker compose -p posthog \
+              -f docker-compose.dev.yml \
+              -f docker-compose.profiles.yml \
+              -f docker-compose.niteshift.yml \
+              up --remove-orphans
+      port: 8011
+      stopGracePeriod: 60s
+
+    # Owns the host processes: Django, the Vite dev server, Celery and the
+    # migrations, all under phrocs — the runner `hogli start` uses. phrocs has no
+    # foreground mode (its TUI needs a TTY, and it balloons under a pseudo-TTY),
+    # so this starts it detached, then holds the service open for its lifetime
+    # and stops it on shutdown.
+    - name: dev-stack
+      command: |
+          set -euo pipefail
+          export PATH="/opt/node/bin:$PATH"
+          source .venv/bin/activate
+
+          # The browser reaches the app through the preview URL, so Django has to
+          # accept it as a POST origin. Absent while onboarding, before this file
+          # is committed.
+          export EXTRA_CSRF_TRUSTED_ORIGINS="${NITESHIFT_PORT_8011_URL:-http://localhost:8011}"
+
+          # The infra service owns the containers, so wait for them rather than
+          # starting them (POSTHOG_SANDBOX below tells phrocs the same thing).
+          POSTHOG_SANDBOX= bin/wait-for-docker
+
+          trap 'phrocs stop >/dev/null 2>&1 || true; exit 0' TERM INT
+
+          ./bin/start -d
+          phrocs wait --timeout 900 || true
+
+          while pgrep -x phrocs >/dev/null 2>&1; do sleep 5 & wait $!; done
+      stopGracePeriod: 60s
+      environment:
+          # Infrastructure is already up and owned by the infra service.
+          - name: POSTHOG_SANDBOX
+            value: '1'
+          # Serve Vite's modules from the page's own origin instead of
+          # http://localhost:8234, which no browser outside the sandbox can reach.
+          - name: JS_URL
+            value: ''
+          # Sandbox runs are not real developer activity.
+          - name: POSTHOG_TELEMETRY_OPT_OUT
+            value: '1'
