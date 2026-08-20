@@ -23,6 +23,9 @@ services:
           export JS_URL=""
           # personhog is not running here; an empty address takes the Django ORM fallbacks.
           export PERSONHOG_ADDR=""
+          # The proxy rewrites the request host, so a form posted from the preview still carries
+          # its own origin. Without this, CSRF rejects every POST from there.
+          export EXTRA_CSRF_TRUSTED_ORIGINS="https://*.preview.niteshift.dev"
           exec ./bin/start-backend
 
     - name: worker
@@ -70,7 +73,14 @@ services:
                   reverse_proxy 127.0.0.1:8234
               }
               handle {
-                  reverse_proxy 127.0.0.1:8000
+                  reverse_proxy 127.0.0.1:8000 {
+                      # A task id can put an underscore in the preview hostname, and Django
+                      # rejects that host as invalid per RFC 1034/1035 whatever ALLOWED_HOSTS
+                      # says. Hand it the origin SITE_URL already names instead. Both headers:
+                      # IS_BEHIND_PROXY makes Django read X-Forwarded-Host first.
+                      header_up Host localhost:{$PORT}
+                      header_up X-Forwarded-Host localhost:{$PORT}
+                  }
               }
               # Django sends X-Frame-Options: SAMEORIGIN, which blanks the preview panel.
               header {
