@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# The frontend watches the whole monorepo across several esbuild and Vite processes, which
+# needs far more inotify watches than the kernel default. Below these the toolbar and
+# worker watchers die with ENOSPC and take the Vite server down with them.
+set -euo pipefail
+
+sysctl -q -w fs.inotify.max_user_watches=1048576
+sysctl -q -w fs.inotify.max_user_instances=8192

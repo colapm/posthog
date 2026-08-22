@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Recovery for a resumed sandbox: both of these live in kernel or boot-time state that a
+# restart resets, and the dev stack does not come up without them.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+.niteshift/files/ensure-dev-limits
+.niteshift/files/ensure-host-aliases

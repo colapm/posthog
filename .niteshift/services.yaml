@@ -1,0 +1,33 @@
+services:
+    # Postgres, ClickHouse, Kafka, Redis, object storage, the feature-flags and personhog
+    # services, and the two Caddy front doors. Compose runs in the foreground so `ns` owns
+    # the whole tree.
+    - name: stack
+      command: |
+          source .niteshift/files/dev-env.sh
+          exec docker compose "${COMPOSE_FILES[@]}" up
+      port: 8010
+      stopGracePeriod: 90s
+      auth:
+          type: cookie-file
+          command: .niteshift/files/preview-auth
+
+    # Django, behind the Caddy front door on 8010.
+    - name: backend
+      command: |
+          source .niteshift/files/dev-env.sh
+          bin/wait-for-docker
+          exec ./bin/start-backend
+
+    # Vite dev server on 8234. Requests for it arrive on 8010 and are routed across.
+    - name: frontend
+      command: |
+          source .niteshift/files/dev-env.sh
+          exec ./bin/start-frontend
+
+    # Background tasks: exports, subscriptions, scheduled insight refreshes.
+    - name: worker
+      command: |
+          source .niteshift/files/dev-env.sh
+          bin/wait-for-docker
+          exec ./bin/start-celery worker

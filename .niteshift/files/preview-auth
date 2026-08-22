@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Sign the seeded dev user in through the app's own login API and hand Niteshift the
+session as Playwright storage state, so the preview opens on an application screen
+instead of the login form."""
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.cookies import SimpleCookie
+
+BASE_URL = os.environ.get("POSTHOG_BASE_URL", "http://localhost:8010").rstrip("/")
+EMAIL = os.environ.get("POSTHOG_DEV_EMAIL", "test@posthog.com")
+PASSWORD = os.environ.get("POSTHOG_DEV_PASSWORD", "12345678")
+STATE_FILE = os.environ["NITESHIFT_AUTH_STATE_FILE"]
+
+HOST = urllib.parse.urlsplit(BASE_URL).hostname or "localhost"
+
+# Every cookie the app has set so far, by name, as (value, attributes).
+jar: dict[str, tuple[str, dict[str, str]]] = {}
+
+
+def absorb(response) -> None:
+    for header in response.headers.get_all("Set-Cookie") or []:
+        parsed = SimpleCookie()
+        parsed.load(header)
+        for name, morsel in parsed.items():
+            jar[name] = (morsel.value, dict(morsel))
+
+
+def request(path: str, body: bytes | None = None, headers: dict[str, str] | None = None):
+    req = urllib.request.Request(BASE_URL + path, data=body, method="POST" if body else "GET")
+    for name, value in (headers or {}).items():
+        req.add_header(name, value)
+    if jar:
+        req.add_header("Cookie", "; ".join(f"{name}={value}" for name, (value, _) in jar.items()))
+    return urllib.request.urlopen(req, timeout=30)
+
+
+def wait_for_login_page():
+    """The port is listening before Django can serve, so give it room to come up."""
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            return request("/login")
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError) as error:
+            if time.monotonic() > deadline:
+                raise SystemExit(f"{BASE_URL}/login never answered: {error}")
+            time.sleep(2)
+
+
+absorb(wait_for_login_page())
+
+try:
+    response = request(
+        "/api/login/",
+        body=json.dumps({"email": EMAIL, "password": PASSWORD}).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "X-CSRFToken": jar.get("posthog_csrftoken", ("", {}))[0],
+            "Referer": f"{BASE_URL}/login",
+        },
+    )
+except urllib.error.HTTPError as error:
+    sys.exit(f"Login as {EMAIL} failed with HTTP {error.code}: {error.read().decode(errors='replace')}")
+absorb(response)
+
+if "sessionid" not in jar:
+    sys.exit("The login response carried no sessionid cookie")
+
+# Playwright storage state, scoped to the application origin. Niteshift takes it from
+# there; the state file never names the preview host itself.
+cookies = [
+    {
+        "name": name,
+        "value": value,
+        "domain": HOST,
+        "path": attributes.get("path") or "/",
+        "expires": (
+            int(time.time()) + int(attributes["max-age"]) if attributes.get("max-age") else -1
+        ),
+        "httpOnly": bool(attributes.get("httponly")),
+        "secure": bool(attributes.get("secure")),
+        "sameSite": (attributes.get("samesite") or "Lax").capitalize(),
+    }
+    for name, (value, attributes) in jar.items()
+]
+
+with open(STATE_FILE, "w") as handle:
+    json.dump({"cookies": cookies, "origins": []}, handle)
+
+print(f"Wrote a session for {EMAIL} to {STATE_FILE}")

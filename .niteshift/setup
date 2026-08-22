@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Prepares a fresh sandbox for PostHog development: host toolchain, dependencies, the
+# dockerised dev stack, database schemas, and a demo account to log in with.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+echo "==> System packages"
+# The Debian list from docs/published/handbook/engineering/manual-dev-setup.md. xmlsec1 is
+# the one that has to be present before `uv sync` builds the Python environment.
+if ! pkg-config --exists xmlsec1; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+        brotli build-essential libffi-dev libpq-dev libxml2 libxmlsec1-dev pkg-config postgresql-client
+fi
+
+echo "==> Node.js"
+# The sandbox image ships its own Node for the agent tooling, so install the version this
+# repository pins next to it rather than over it. dev-env.sh puts it first on PATH.
+NODE_VERSION="$(tr -d 'v \n' < .nvmrc)"
+NODE_DIR="/opt/node-v$NODE_VERSION"
+if [ ! -x "$NODE_DIR/bin/node" ]; then
+    curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.xz" | tar -xJ -C /opt
+    mv "/opt/node-v$NODE_VERSION-linux-x64" "$NODE_DIR"
+fi
+
+echo "==> Rust tooling"
+# sqlx-cli runs the migrations that live outside Django, and the pytest session shells out
+# to it for the persons test database. Take the version from the flox manifest so this
+# environment runs the same one as a laptop.
+export CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup
+if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+fi
+PATH="$CARGO_HOME/bin:$PATH" cargo install --locked sqlx-cli \
+    --version "$(sed -n 's/^sqlx-cli = .*version = "\([^"]*\)".*/\1/p' .flox/env/manifest.toml)" \
+    --no-default-features --features rustls,postgres
+
+.niteshift/files/ensure-dev-limits
+.niteshift/files/ensure-host-aliases
+
+source .niteshift/files/dev-env.sh
+corepack enable --install-directory "$NODE_DIR/bin"
+
+echo "==> Python dependencies"
+uv sync
+
+echo "==> Node dependencies"
+pnpm install --frozen-lockfile --prefer-offline
+# Storybook and end-to-end tests drive a real browser; the lockfile picks the revision.
+pnpm exec playwright install --with-deps chromium
+
+echo "==> GeoIP database"
+# The feature-flags container exits on startup when this file is missing.
+[ -f share/GeoLite2-City.mmdb ] || ./bin/download-mmdb
+chmod 0755 share/GeoLite2-City.mmdb
+
+echo "==> Dev stack"
+ns services start stack
+bin/wait-for-docker objectstorage
+
+echo "==> Database schemas"
+# Every scope except tasks-oauth, which needs an OIDC signing key that only the background
+# agents feature uses. bin/migrate has no exclude flag, so the rest are named.
+./bin/migrate \
+    --scope=postgres --scope=clickhouse --scope=persons --scope=async \
+    --scope=cyclotron --scope=behavioral-cohorts --scope=flags-read-store
+
+echo "==> Demo account"
+# generate_demo_data disambiguates a colliding email into a second account, so only seed
+# when the account is absent.
+if [ "$(python manage.py shell -c "
+from posthog.models import User
+print(User.objects.filter(email='test@posthog.com').exists())
+")" = "False" ]; then
+    # A small simulation: enough events for the product screens to show real numbers
+    # without spending several minutes on the default 500 clusters over 150 days.
+    python manage.py generate_demo_data \
+        --seed niteshift --n-clusters 30 --days-past 30 --days-future 7 \
+        --skip-materialization --skip-flag-sync
+else
+    echo "test@posthog.com already exists - skipping"
+fi
+
+echo "==> Setup complete"
