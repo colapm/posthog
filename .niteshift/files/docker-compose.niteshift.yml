@@ -1,0 +1,101 @@
+# Compose overrides for the Niteshift sandbox. Layered after docker-compose.dev.yml
+# and docker-compose.profiles.yml so the dev stack is otherwise unchanged.
+
+services:
+    clickhouse:
+        # Sandbox infrastructure already owns host port 8443, and the dev stack never
+        # talks to ClickHouse over TLS, so drop both TLS publishes.
+        ports: !override
+            - '8123:8123'
+            - '9000:9000'
+            - '9009:9009'
+
+    proxy:
+        # `always` brings the container back after a Docker daemon restart even when the
+        # supervised stack was stopped on purpose.
+        restart: unless-stopped
+        # The app's front door moves to niteshift-proxy, which fixes browser headers.
+        ports: !override
+            - '127.0.0.1:8011:8000'
+
+    # Django reads every person and group record through personhog, so without it group
+    # type lookups fail on each page load. Both ship as prebuilt images: un-gate them
+    # rather than turning on the whole ingestion profile they sit behind.
+    personhog-replica:
+        profiles: !override []
+
+    personhog-router:
+        profiles: !override []
+
+    # Front door for the preview. The Vite dev server and Django have to answer on one
+    # origin, because the browser reaches them through a preview host rather than
+    # localhost, and only same-origin asset URLs work from both. Everything the dev
+    # stack's own Caddy routes stays its job.
+    niteshift-proxy:
+        image: caddy:2.10.2-alpine
+        restart: unless-stopped
+        ports:
+            - '8010:8000'
+        extra_hosts:
+            - 'vite:host-gateway'
+        depends_on:
+            - proxy
+        command: sh -euc 'printf "%s" "$$CADDYFILE" > /etc/caddy/Caddyfile && exec caddy run --config /etc/caddy/Caddyfile'
+        environment:
+            CADDYFILE: |
+                {
+                    admin off
+                    auto_https off
+                }
+                :8000 {
+                    # The preview panel embeds the app in an iframe on niteshift.dev, which
+                    # Django's SAMEORIGIN header refuses. Name the allowed embedders instead
+                    # of dropping the protection.
+                    header {
+                        -X-Frame-Options
+                        Content-Security-Policy "frame-ancestors 'self' https://niteshift.dev https://*.niteshift.dev"
+                    }
+
+                    # Django serves its own static files. Vite's dev proxy for /static points
+                    # at a host and port that granian does not bind in this layout.
+                    handle /static/* {
+                        reverse_proxy proxy:8000
+                    }
+
+                    # Vite's internals, its module graph, and everything it aliases. The app
+                    # has no route of its own under any of these.
+                    @vite path /@* /src/* /node_modules/* /__vite_ping
+                    handle @vite {
+                        reverse_proxy vite:8234
+                    }
+
+                    # Hot reload and its liveness ping. The Vite client can only address the
+                    # port the page came from, so both sockets arrive here rather than on 8234.
+                    @vite-ws {
+                        header Upgrade websocket
+                        header Sec-WebSocket-Protocol vite-*
+                    }
+                    handle @vite-ws {
+                        reverse_proxy vite:8234
+                    }
+
+                    # frontend/public is served from the root, so a request for a file could
+                    # belong to either server. Vite answers 404 for anything that is not a real
+                    # file, which makes it safe to ask first and let Django answer the rest.
+                    @file {
+                        method GET HEAD
+                        path_regexp \.[A-Za-z0-9]+$
+                    }
+                    handle @file {
+                        reverse_proxy vite:8234 {
+                            @miss status 404
+                            handle_response @miss {
+                                reverse_proxy proxy:8000
+                            }
+                        }
+                    }
+
+                    handle {
+                        reverse_proxy proxy:8000
+                    }
+                }

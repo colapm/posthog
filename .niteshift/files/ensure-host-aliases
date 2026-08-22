@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# The dev stack addresses its containers by name (db, kafka, clickhouse, ...) from both
+# sides of the Docker boundary, so the host has to resolve those names too.
+# See docs/published/handbook/engineering/developing-locally.md.
+set -euo pipefail
+
+MARKER='# posthog dev stack (niteshift)'
+ALIASES='db redis7 kafka clickhouse clickhouse-coordinator objectstorage seaweedfs temporal'
+
+grep -qF "$MARKER" /etc/hosts && exit 0
+printf '%s\n127.0.0.1 %s\n' "$MARKER" "$ALIASES" >> /etc/hosts
+echo "Added dev stack host aliases to /etc/hosts"
